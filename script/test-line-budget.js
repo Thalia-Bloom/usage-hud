@@ -4,7 +4,9 @@ const assert = require('assert');
 const { byDir, total } = require('./count-shipped-lines.js');
 
 /** Raised 2026-11-18 from 39400 to 40300: restored multi-bar StatusBarController and per-lane StatusPanel/LaneBars, and added ResetRadar + ResetRadarTests. */
-const CEILING = 40300;
+/** Raised 2026-11-19 from 40300 to 40800: banked resets and credits per lane (BankedResets.swift, its tests, writer fields, r1151). */
+/** Raised 2026-12-05 from 41600 to 42000: early weekly reset parity and Antigravity Claude/GPT sub-pool reset pings + tests (r2321). */
+const CEILING = 42000;
 /** 50%+ cut target for follow-up PRs; this test does not enforce it yet. */
 const TARGET = 19450;
 

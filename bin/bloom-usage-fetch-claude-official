@@ -1036,6 +1036,14 @@ def build_api_payload(body: dict[str, Any], captured_at: datetime) -> dict[str, 
                 skills.append({"name": "Limit · Fable weekly", "percent": percent})
             elif display_name:
                 skills.append({"name": f"Limit · {display_name} weekly", "percent": percent})
+        # limits[] may leave the 5-hour window out while the top-level slot carries it (r1154).
+        five_hour = body.get("five_hour")
+        if session_item is None and isinstance(five_hour, dict) and five_hour.get("utilization") is not None:
+            reset_dt = parse_resets_at(five_hour.get("resets_at"))
+            current_session_metric = window_metric_from_reset(
+                "5-hour limit", five_hour.get("utilization"), reset_dt, captured_at, is_5h=True
+            )
+            raw_limits.append({"kind": "session", "percent": five_hour.get("utilization"), "resets_at": five_hour.get("resets_at")})
     else:
         five_hour = body.get("five_hour")
         seven_day = body.get("seven_day")
@@ -1094,8 +1102,9 @@ def build_api_payload(body: dict[str, Any], captured_at: datetime) -> dict[str, 
         "source": "api",
         "limits": raw_limits,
         "contributorsNote": (
-            "Driver breakdown is not part of the usage endpoint; Claude Code "
-            "computes it from a local transcript scan."
+            "The usage endpoint splits the week by surface (Claude Code, Chats, "
+            "Cowork, Other) in reported.breakdown; drivers inside Claude Code "
+            "come from a local transcript scan."
         ),
     }
     extra_usage = body.get("extra_usage")
@@ -1106,7 +1115,96 @@ def build_api_payload(body: dict[str, Any], captured_at: datetime) -> dict[str, 
             "monthlyLimit": extra_usage.get("monthly_limit"),
         }
     payload["officialUsage"] = official_usage
+    payload["banked"] = banked_from_body(body, captured_iso)
+    payload["reported"] = reported_from_body(body, captured_iso)
     return payload
+
+
+# Slots the HUD already shows in its own words (r1154); any other slot that
+# carries a value is passed on in plain words, so a promo or a new kind of
+# allowance shows up the day Anthropic starts sending it.
+SHOWN_SLOTS = {"limits", "five_hour", "seven_day", "extra_usage", "spend", "seven_day_breakdown",
+               "weekly_scoped_shares", "member_dashboard_available"}
+PRIVATE_KEY = re.compile(r"(^|_)(id|uuid|email|account|org|organization|token|key|secret|user)s?($|_)", re.I)
+
+
+def is_empty(value: Any) -> bool:
+    return value is None or value == {} or value == [] or value == ""
+
+
+def plain(value: Any, depth: int = 0) -> str:
+    """A slot's contents in short plain words, without ids, emails or tokens."""
+    if isinstance(value, dict):
+        parts = [f"{k.replace('_', ' ')} {plain(v, depth + 1)}" for k, v in value.items()
+                 if not PRIVATE_KEY.search(str(k)) and not is_empty(v)]
+        return ("(" + ", ".join(parts) + ")" if depth else ", ".join(parts)) if parts else "empty"
+    if isinstance(value, list):
+        return "[" + ", ".join(plain(v, depth + 1) for v in value[:5]) + (", …" if len(value) > 5 else "") + "]"
+    if isinstance(value, str):
+        hidden = "@" in value or re.fullmatch(r"[A-Za-z0-9_\-]{24,}", value) or re.fullmatch(r"[0-9a-f\-]{32,36}", value, re.I)
+        return "(hidden)" if hidden else value[:80]
+    return json.dumps(value)
+
+
+def money_minor(value: Any) -> dict[str, Any] | None:
+    """{amount_minor, currency, exponent} or a plain number, as an amount the readers can print."""
+    if isinstance(value, dict) and isinstance(value.get("amount_minor"), (int, float)):
+        return {"minor": value["amount_minor"], "unit": value.get("currency"),
+                "decimals": value.get("exponent") if isinstance(value.get("exponent"), int) else 2}
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return {"minor": value, "unit": None, "decimals": 0}
+    return None
+
+
+def reported_from_body(body: dict[str, Any], captured_iso: str) -> dict[str, Any]:
+    """What the usage endpoint gives beyond the windows (r1154): every top-level
+    slot and whether it is empty, the plain contents of slots the HUD does not
+    show yet, credits from `spend`, Fable's share of the week, where the week
+    went by surface, and a locked reason. The readers decide what is news."""
+    spend = body.get("spend") if isinstance(body.get("spend"), dict) else None
+    reload = spend.get("auto_reload") if spend else None
+    shares = body.get("weekly_scoped_shares") if isinstance(body.get("weekly_scoped_shares"), list) else []
+    share = next((s for s in shares if isinstance(s, dict) and s.get("limit_index") == 1), shares[0] if shares and isinstance(shares[0], dict) else None)
+    breakdown = body.get("seven_day_breakdown") if isinstance(body.get("seven_day_breakdown"), dict) else None
+    seven = body.get("seven_day") if isinstance(body.get("seven_day"), dict) else {}
+    return {
+        "checkedAt": captured_iso,
+        "slots": {str(k): not is_empty(v) for k, v in body.items()},
+        "values": {str(k): plain(v)[:240] for k, v in body.items() if k not in SHOWN_SLOTS and not is_empty(v)},
+        "credits": {
+            "enabled": spend.get("enabled") if isinstance(spend.get("enabled"), bool) else None,
+            "balance": money_minor(spend.get("balance")),
+            "autoReload": reload if isinstance(reload, bool) else reload.get("enabled") if isinstance(reload, dict) and isinstance(reload.get("enabled"), bool) else None,
+            "canBuy": spend.get("can_purchase_credits") if isinstance(spend.get("can_purchase_credits"), bool) else None,
+        } if spend else None,
+        "fableShare": {"used": share.get("used_percent_of_weekly"), "allowance": share.get("allowance_percent_of_weekly")}
+        if share and isinstance(share.get("used_percent_of_weekly"), (int, float)) and isinstance(share.get("allowance_percent_of_weekly"), (int, float)) else None,
+        "breakdown": {
+            "since": breakdown.get("window_started_at"),
+            "rows": [{"name": str(r.get("display_name") or r.get("key") or "Other"), "share": r.get("percent"), "ofLimit": r.get("percent_of_limit")}
+                     for r in breakdown.get("rows") or [] if isinstance(r, dict) and isinstance(r.get("percent_of_limit"), (int, float))],
+        } if breakdown else None,
+        "lockedReason": plain(seven.get("locked_reason"))[:120] if not is_empty(seven.get("locked_reason")) else None,
+    }
+
+
+def banked_from_body(body: dict[str, Any], captured_iso: str) -> dict[str, Any]:
+    """The usage endpoint has no banked resets, so `resets` stays None ("none
+    reported"). Its credits are extra usage: on or off, spent this month, cap."""
+    extra = body.get("extra_usage")
+    credits = None
+    if isinstance(extra, dict) and extra:
+        number = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        credits = {
+            "kind": "extra-usage",
+            "enabled": extra.get("is_enabled") if isinstance(extra.get("is_enabled"), bool) else None,
+            "used": number(extra.get("used_credits")),
+            "limit": number(extra.get("monthly_limit")),
+            "unit": extra.get("currency") if isinstance(extra.get("currency"), str) else None,
+            "decimals": extra.get("decimal_places") if isinstance(extra.get("decimal_places"), int) else None,
+            "empty": extra.get("disabled_reason") == "out_of_credits",
+        }
+    return {"checkedAt": captured_iso, "resets": None, "credits": credits}
 
 
 def _write_aborted_status(captured_at: datetime) -> int:

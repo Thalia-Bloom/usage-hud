@@ -38,6 +38,7 @@ BINARIES=(
   bloom-usage-write-claude
   bloom-usage-fetch-claude-official
   bloom-usage-write-codex
+  bloom-usage-codex-use-reset
   bloom-usage-fetch-gemini
   bloom-usage-write-gemini-agy
   bloom-usage-write-grok

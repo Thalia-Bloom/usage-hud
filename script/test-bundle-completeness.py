@@ -51,6 +51,7 @@ def main() -> int:
         "bloom-budget-update",
         "bloom-node",
         "bloom-usage-capture.sh",
+        "bloom-usage-codex-use-reset",  # r1154: spends a banked reset on his tap only
         "bloom-usage-fetch-claude-official",
         "bloom-usage-statusline-tap",
         "bloom-usage-write-claude",

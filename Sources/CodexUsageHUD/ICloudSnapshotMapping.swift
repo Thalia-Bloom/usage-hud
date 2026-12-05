@@ -24,7 +24,8 @@ extension ICloudUsageSnapshot {
                 add(snapshot.weekFable, label: "Fable week")
                 // Providers with named custom quotas use windows instead of the two standard slots.
                 if windows.isEmpty {
-                    for (index, metric) in snapshot.windows.enumerated() {
+                    let ownWindows = snapshot.windows.filter { !UsageSnapshot.isForeignPoolWindow($0, provider: definition.id) }
+                    for (index, metric) in ownWindows.enumerated() {
                         add(metric, label: "Window \(index + 1)")
                     }
                 }

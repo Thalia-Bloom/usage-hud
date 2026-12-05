@@ -71,6 +71,7 @@ async function refreshAccountQuota() {
     snapshot.sourceKind = 'official_app_server';
     snapshot.confidence = 'official';
     snapshot.confidenceNote = 'Quota read from the authenticated Codex CLI account service.';
+    snapshot.banked = bankedFromAccount(result, rate, observed);
     const accountPath = path.join(STATE_DIR, 'codex-account-usage.json');
     let previous;
     try { previous = JSON.parse(fs.readFileSync(accountPath, 'utf8')); } catch (_) {}
@@ -79,6 +80,40 @@ async function refreshAccountQuota() {
     // Preserve actual observation age; failed fetches never freshen cached quota.
     console.error('Codex account quota refresh failed; retaining session/cache observations.');
   }
+}
+
+// Banked resets and credits, as the account service reports them. A missing
+// summary stays null ("none reported"), never a zero that looks like a reading.
+function bankedFromAccount(result, rate, observed) {
+  const iso = s => typeof s === 'number' && Number.isFinite(s) ? new Date(s * 1000).toISOString() : null;
+  const summary = result && result.rateLimitResetCredits;
+  const count = summary ? Number(summary.availableCount) : NaN;
+  const resets = Number.isFinite(count) && count >= 0 ? {
+    count,
+    items: Array.isArray(summary.credits) ? summary.credits
+      .filter(c => c && c.id && (c.status === 'available' || c.status === 'redeeming'))
+      .map(c => ({id: String(c.id), title: c.title || null, description: c.description || null, status: c.status,
+                  resetType: c.resetType || null, grantedAt: iso(c.grantedAt), expiresAt: iso(c.expiresAt)})) : null
+  } : null;
+  const c = rate && rate.credits;
+  const balance = c && c.balance != null && Number.isFinite(Number(c.balance)) ? Number(c.balance) : null;
+  const credits = c ? {kind: 'prepaid', balance, unit: 'credits', unlimited: c.unlimited === true} : null;
+  return {checkedAt: observed, resets, credits, access: accessFromAccount(result, rate, observed)};
+}
+
+// Whether ordinary use is allowed right now (r1154). Null means the account
+// service did not say; never inferred from percentages. unlockAt is the
+// latest reset among windows at 100%, the time the account names for unlock.
+function accessFromAccount(result, rate, observed) {
+  const allowed = result && typeof result.ordinaryUsageAllowed === 'boolean' ? result.ordinaryUsageAllowed : null;
+  const full = [rate && rate.primary, rate && rate.secondary]
+    .filter(w => w && Number(w.usedPercent) >= 100 && Number.isFinite(w.resetsAt)).map(w => w.resetsAt);
+  const upsell = result && result.rateLimitUpsell;
+  const at = full.length ? Math.max(...full) : upsell && Number.isFinite(upsell.reset_at) ? upsell.reset_at : null;
+  return {checkedAt: observed, ordinaryAllowed: allowed,
+          reached: rate && typeof rate.rateLimitReachedType === 'string' ? rate.rateLimitReachedType : null,
+          spendControl: rate && typeof rate.spendControlReached === 'boolean' ? rate.spendControlReached : null,
+          unlockAt: allowed === false && at ? new Date(at * 1000).toISOString() : null};
 }
 
 function readAccountQuota() {
@@ -168,6 +203,8 @@ function loadSnapshot() {
           .map(([id, w]) => ({...w, id, state: Date.parse(w.resetAt) <= Date.now() ? 'expired' : 'live'}));
         return merged;
       }
+      // Session logs carry no banked resets: keep the account's, with its own read time.
+      if (local && official.banked && official.provider === 'codex') local.banked = official.banked;
     } catch (_) { /* Session events remain the fallback. */ }
   }
   return local;

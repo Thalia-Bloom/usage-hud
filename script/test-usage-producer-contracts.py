@@ -113,10 +113,16 @@ for line in sys.stdin:
         if os.environ.get('FAIL_QUOTA'):
             print(json.dumps({'id': 2, 'error': {'message': 'unavailable'}}), flush=True)
         else:
-            print(json.dumps({'id': 2, 'result': {'rateLimitsByLimitId': {'codex': {
+            print(json.dumps({'id': 2, 'result': {'ordinaryUsageAllowed': False, 'rateLimitsByLimitId': {'codex': {
                 'limitId': 'codex', 'primary': {'usedPercent': 12, 'windowDurationMins': 300, 'resetsAt': int(time.time()) + 3600},
-                'secondary': {'usedPercent': 61, 'windowDurationMins': 10080, 'resetsAt': int(time.time()) + 86400}
-            }}}}), flush=True)
+                'secondary': {'usedPercent': 61, 'windowDurationMins': 10080, 'resetsAt': int(time.time()) + 86400},
+                'credits': {'hasCredits': True, 'unlimited': False, 'balance': '50'},
+                'rateLimitReachedType': 'rate_limit_reached', 'spendControlReached': False
+            }}, 'rateLimitResetCredits': {'availableCount': 2, 'credits': [
+                {'id': 'made-up-1', 'resetType': 'codexRateLimits', 'status': 'available', 'grantedAt': 1795000000,
+                 'expiresAt': 1795600000, 'title': 'Weekly reset', 'description': None},
+                {'id': 'made-up-2', 'resetType': 'codexRateLimits', 'status': 'redeemed', 'grantedAt': 1795000000,
+                 'expiresAt': None, 'title': None, 'description': None}]}}}), flush=True)
 """)
         cli.chmod(0o755)
         calls = root / "calls"
@@ -129,6 +135,16 @@ for line in sys.stdin:
         first = run()
         assert first['sourceKind'] == 'official_app_server'
         assert first['week']['usedPct'] == 61 and first['currentSession']['usedPct'] == 12
+        banked = first['banked']  # r1151: banked resets and credits, as the account service reports them
+        assert banked['checkedAt'] == first['eventAt'] and banked['resets']['count'] == 2
+        assert [i['id'] for i in banked['resets']['items']] == ['made-up-1'], 'a redeemed reset is not banked'
+        assert banked['resets']['items'][0]['expiresAt'].startswith('2026-11-2')
+        assert banked['credits'] == {'kind': 'prepaid', 'balance': 50, 'unit': 'credits', 'unlimited': False}
+        # r1154: whether ordinary use is allowed, and when it unlocks; never inferred from percentages.
+        access = banked['access']
+        assert access['ordinaryAllowed'] is False and access['reached'] == 'rate_limit_reached' and access['spendControl'] is False
+        assert access['unlockAt'] is None, 'no window at 100%, so no unlock time is made up'
+        assert banked['resets']['items'][0]['description'] is None and banked['resets']['items'][0]['resetType'] == 'codexRateLimits'
         assert run()['eventAt'] == first['eventAt'] and calls.read_text() == 'x'
         env['CODEX_USAGE_HUD_MANUAL_REFRESH'] = '1'
         second = run()
@@ -520,13 +536,12 @@ def test_gemini_agy_single_bucket_quota() -> None:
     )
     assert snapshot["week"]["usedPct"] == 25
     assert "currentSession" not in snapshot
-    assert [item["id"] for item in snapshot["windows"]] == ["week"]
-    assert snapshot["windows"][0]["usedPct"] == 25
+    windows = {item["id"]: item for item in snapshot["windows"]}
+    assert windows["week"]["usedPct"] == 25
+    assert windows["5h"]["state"] == "unknown" and "usedPct" not in windows["5h"]
 
 
-def test_gemini_agy_falls_back_to_fullest_bucket_when_no_gemini_group() -> None:
-    # No group displayName matches /gemini/i at all: the row still needs a
-    # number, so it falls back to the fullest bucket rather than going blank.
+def test_gemini_agy_keeps_missing_windows_unknown() -> None:
     future = datetime.fromtimestamp(time.time() + 7200, timezone.utc).isoformat().replace("+00:00", "Z")
     snapshot = gemini_agy_snapshot(
         {
@@ -541,8 +556,29 @@ def test_gemini_agy_falls_back_to_fullest_bucket_when_no_gemini_group() -> None:
             ]
         }
     )
-    assert snapshot["week"]["usedPct"] == 90
-    assert snapshot["currentSession"]["usedPct"] == 40
+    assert "week" not in snapshot and "currentSession" not in snapshot
+    assert all(w["state"] == "unknown" and "usedPct" not in w for w in snapshot["windows"])
+    assert snapshot["pools"][0]["usedPct"] == 90
+    mixed = {"groups": [{"displayName": "Renamed group", "buckets": [
+        antigravity_bucket("gemini-weekly", "week", 0.02, future),
+        antigravity_bucket("3p-5h", "5h", 40, future),
+        antigravity_bucket("other", "day", 75, future),
+        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": None, "resetTime": future},
+        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": -0.5, "resetTime": future},
+        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": True, "resetTime": future}]}]}
+    snapshot = gemini_agy_snapshot(mixed)
+    assert snapshot["week"]["usedPct"] == 0.02 and "currentSession" not in snapshot
+    assert snapshot["extraUsage"] == "Gemini weekly <1% · Claude/GPT (agy) 5h 40%"
+    assert snapshot["windows"][1].get("resetLabel")
+    assert len(snapshot["contributors"]) == 2
+    bad_reset = {"groups": [{"displayName": "Gemini models", "buckets": [
+        {"bucketId": "gemini-weekly", "window": "week", "remainingFraction": 1, "resetTime": "not-a-date"},
+        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1, "resetTime": "2019-01-01T00:00:00Z"}]}]}
+    bad_snap = gemini_agy_snapshot(bad_reset)
+    assert "week" not in bad_snap and "currentSession" not in bad_snap
+    assert all(w["state"] == "unknown" and "usedPct" not in w for w in bad_snap["windows"])
+    stale = gemini_agy_snapshot(mixed, cache_age_seconds=9000)
+    assert "week" not in stale and all(w["state"] == "unknown" for w in stale["windows"])
 
 
 def test_gemini_agy_cache_reuse_carries_honest_age() -> None:
@@ -650,9 +686,10 @@ def test_gemini_agy_probe_reads_both_groups_and_paces_spawns() -> None:
         assert snap["source"] == "antigravity cli /quota"
         assert snap["health"]["verdict"] == "fresh"
         pools = {pool["id"]: pool for pool in snap["pools"]}
-        assert pools["gemini"]["remainingFraction"] == 0.9685
+        remaining = AGY_QUOTA_JSON["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"]
+        assert pools["gemini"]["remainingFraction"] == remaining
         assert pools["claude-gpt"]["remainingFraction"] == 1
-        assert snap["week"]["usedPct"] == 3.2
+        assert abs(snap["week"]["usedPct"] - (1 - remaining) * 100) < 1e-9
         argv = calls.read_text().splitlines()
         assert argv == [f"-p /quota --output-format json --print-timeout 40s --log-file {state}/agy-probe.log"]
 
@@ -689,6 +726,79 @@ def test_gemini_agy_probe_reads_both_groups_and_paces_spawns() -> None:
         write_json(state / "gemini-usage.json", snap)
         run_node(ROOT / "bin/bloom-usage-write-gemini-agy", [], env)
         assert len(calls.read_text().splitlines()) == 3, "expired reset bucket should trigger refresh past 2m"
+
+
+def test_gemini_agy_epoch_zero_and_already_probed_expired_do_not_burn_cap() -> None:
+    """Antigravity returns 1970-01-01T00:00:00Z for untouched pools (Claude/GPT).
+    Epoch-zero sentinels must be stripped to null (never rendered as Dec 31 1969)
+    and must NOT trigger expired-bucket fast refreshes every 5 minutes."""
+    with tempfile.TemporaryDirectory(prefix="usage-gemini-epoch-") as raw:
+        root = Path(raw)
+        state = root / "state"
+        future = datetime.fromtimestamp(time.time() + 4 * 3600, timezone.utc).isoformat().replace("+00:00", "Z")
+        epoch_quota = {
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.996, "reset_time": future},
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.99, "reset_time": future},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+        calls = root / "agy-calls.log"
+        quota_file = root / "agy-quota.json"
+        quota_file.write_text(json.dumps(epoch_quota))
+        agy = root / "agy-epoch"
+        write_executable(agy, f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{calls}"\ncat "{quota_file}"\nexit 0\n')
+        env = clean_env(root, state, {"BLOOM_AGY_BIN": str(agy)})
+
+        # First read writes the snapshot with epoch-zero reset_time stripped.
+        result = run_node(ROOT / "bin/bloom-usage-write-gemini-agy", [], env)
+        assert result.returncode == 0, result.stderr or result.stdout
+        assert len(calls.read_text().splitlines()) == 1
+        snap = json.loads((state / "gemini-usage.json").read_text())
+        pools = {p["id"]: p for p in snap["pools"]}
+        assert "resetAt" not in pools["claude-gpt"], f"epoch-zero resetAt leaked: {pools['claude-gpt']}"
+        cg_group = [g for g in snap["antigravity"]["quota"]["groups"] if "Claude" in g["displayName"]][0]
+        assert all(b["resetTime"] is None for b in cg_group["buckets"]), cg_group
+        cg_contribs = [c for c in snap["contributors"] if "Claude/GPT" in c["label"]]
+        assert all("Dec 31" not in c["note"] and "Not started" in c["note"] for c in cg_contribs), cg_contribs
+
+        # 5 minutes later (inside the 30-min spacing): must NOT respawn on epoch-zero buckets.
+        probe = json.loads((state / "gemini-agy-probe-state.json").read_text())
+        probe["lastAttemptAt"] = datetime.fromtimestamp(time.time() - 300, timezone.utc).isoformat()
+        write_json(state / "gemini-agy-probe-state.json", probe)
+        snap["antigravity"]["capturedAt"] = datetime.fromtimestamp(time.time() - 300, timezone.utc).isoformat()
+        # Even if a pre-fix snapshot on disk still holds raw 1970-01-01T00:00:00Z, it must not respawn!
+        snap["antigravity"]["quota"]["groups"][1]["buckets"][0]["resetTime"] = "1970-01-01T00:00:00Z"
+        write_json(state / "gemini-usage.json", snap)
+        run_node(ROOT / "bin/bloom-usage-write-gemini-agy", [], env)
+        assert len(calls.read_text().splitlines()) == 1, "epoch-zero resetTime bypassed 30m spacing"
+
+        # If a real bucket's resetTime was ALREADY in the past when capturedAt was recorded,
+        # we already probed post-reset; do not loop every 5m burning the daily cap.
+        snap["antigravity"]["capturedAt"] = datetime.fromtimestamp(time.time() - 300, timezone.utc).isoformat()
+        snap["antigravity"]["quota"]["groups"][0]["buckets"][1]["resetTime"] = datetime.fromtimestamp(time.time() - 600, timezone.utc).isoformat()
+        write_json(state / "gemini-usage.json", snap)
+        run_node(ROOT / "bin/bloom-usage-write-gemini-agy", [], env)
+        assert len(calls.read_text().splitlines()) == 1, "already-probed past resetTime must not loop every 5m"
 
 
 def test_gemini_agy_probe_schedule_never_goes_stale() -> None:
@@ -832,6 +942,10 @@ def test_grok_writer_stamps_window_from_billing_not_idle_session() -> None:
     assert snap["official"]["periodEnd"] == "2026-09-03T02:09:29.213Z"
     # The source event stays observable, but an idle run is not a session today.
     assert "session" not in (snap.get("extraUsage") or "")
+    # r1151: Grok reports no banked resets; its credits are the prepaid balance, or none reported.
+    assert snap["banked"]["resets"] is None and snap["banked"]["checkedAt"] == snap["official"]["capturedAt"]
+    prepaid = grok_writer_snapshot({"config": {**grok_billing_config(1.0)["config"], "prepaidBalance": {"val": 0}}}, idle_at)
+    assert prepaid["banked"]["credits"] == {"kind": "prepaid", "balance": 0, "unit": None, "unlimited": False}
 
 
 def test_grok_writer_refetches_when_local_session_moves() -> None:
@@ -866,6 +980,28 @@ def test_install_manifest_has_runtime_parity() -> None:
     assert 'echo "Usage HUD uninstalled. State preserved unless REMOVE_STATE=1 was set."' in uninstall
 
 
+def test_budget_notify_skips_unknown_and_null_week() -> None:
+    with tempfile.TemporaryDirectory(prefix="usage-notify-") as raw:
+        root = Path(raw)
+        state = root / "state"
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        log = root / "osascript.log"
+        write_executable(fake_bin / "osascript", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
+        future = datetime.fromtimestamp(time.time() + 3600, timezone.utc).isoformat().replace("+00:00", "Z")
+        write_json(state / "token-budget-state-gemini.json", {"mode": "unknown", "modeLabel": "Unknown"})
+        write_json(state / "gemini-usage.json", {"week": {"usedPct": None, "state": "unknown", "resetAt": future}})
+        env = clean_env(root, state)
+        env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+        result = run_node(ROOT / "bin/bloom-budget-notify", [], env)
+        assert result.returncode == 0, result.stderr
+        assert not log.exists() or not log.read_text().strip(), f"unexpected alert: {log.read_text()}"
+        write_json(state / "token-budget-state-gemini.json", {"mode": "green", "modeLabel": "Normal", "weeklyUsedPct": 0.2})
+        result = run_node(ROOT / "bin/bloom-budget-notify", [], env)
+        assert result.returncode == 0, result.stderr
+        assert "weekly <1%" in log.read_text(), log.read_text()
+
+
 TESTS = [
     test_codex_account_poll_refresh_and_failure_age,
     test_codex_classifies_and_dual_writes,
@@ -879,16 +1015,18 @@ TESTS = [
     test_gemini_has_no_legacy_oauth_fetcher,
     test_gemini_agy_windows_match_v1_week_and_session,
     test_gemini_agy_single_bucket_quota,
-    test_gemini_agy_falls_back_to_fullest_bucket_when_no_gemini_group,
+    test_gemini_agy_keeps_missing_windows_unknown,
     test_gemini_agy_total_failure_writes_status_and_nonzero_exit,
     test_gemini_agy_cache_reuse_carries_honest_age,
     test_gemini_agy_resolves_agy_from_path_without_local_bin,
     test_gemini_agy_probe_reads_both_groups_and_paces_spawns,
+    test_gemini_agy_epoch_zero_and_already_probed_expired_do_not_burn_cap,
     test_gemini_agy_probe_schedule_never_goes_stale,
     test_gemini_agy_probe_backs_off_and_kills_its_group,
     test_grok_writer_stamps_window_from_billing_not_idle_session,
     test_grok_writer_refetches_when_local_session_moves,
     test_install_manifest_has_runtime_parity,
+    test_budget_notify_skips_unknown_and_null_week,
 ]
 
 

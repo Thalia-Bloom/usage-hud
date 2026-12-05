@@ -137,6 +137,7 @@ enum UsageStore {
         calendar: Calendar
     ) -> UsageSnapshot.WindowMetric {
         var preserved = window
+        if window.isUnknown { return preserved }
         let resetPassed = UsageInsights.resetDate(for: window, now: now, calendar: calendar).map { $0 <= now } ?? false
         guard resetPassed || window.isExpired else { return preserved }
         preserved.state = "expired"

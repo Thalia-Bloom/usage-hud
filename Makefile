@@ -85,7 +85,7 @@ support-dirs:
 	@echo "support dirs ready"
 
 install-bin: support-dirs
-	@for f in bloom-budget-notify bloom-budget-update bloom-node bloom-usage-capture.sh bloom-usage-fetch-claude-official bloom-usage-statusline-tap bloom-usage-write-claude bloom-usage-write-codex bloom-usage-write-gemini-agy bloom-usage-write-grok codex-usage-doctor codex-usage-refresh codex-usage-write; do \
+	@for f in bloom-budget-notify bloom-budget-update bloom-node bloom-usage-capture.sh bloom-usage-codex-use-reset bloom-usage-fetch-claude-official bloom-usage-statusline-tap bloom-usage-write-claude bloom-usage-write-codex bloom-usage-write-gemini-agy bloom-usage-write-grok codex-usage-doctor codex-usage-refresh codex-usage-write; do \
 		cp "bin/$$f" "$(HOME)/.local/bin/$$f"; \
 		chmod +x "$(HOME)/.local/bin/$$f"; \
 		echo "installed $$f"; \

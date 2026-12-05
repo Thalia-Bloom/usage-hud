@@ -108,7 +108,7 @@ enum HeroVerdict {
             .filter { $0.1 < 60 }
             .min { $0.1 < $1.1 }
         guard let (lane, used) = best else { return nil }
-        return "\(lane.name) has room · \(Int(used.rounded()))% used"
+        return "\(lane.name) has room · \(StatusItemText.percent(used)) used"
     }
 }
 

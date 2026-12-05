@@ -351,6 +351,9 @@ function buildSnapshot({ billing, prior, local, health, capturedAt }) {
     skills,
     subagents: [],
     official,
+    // Grok's billing reports no banked resets; its credits are the prepaid balance (unit not given).
+    banked: official ? { checkedAt: official.capturedAt, resets: null,
+      credits: official.prepaidBalance == null ? null : { kind: 'prepaid', balance: official.prepaidBalance, unit: null, unlimited: false } } : undefined,
     windows,
     health,
     sourcePath: path.join(GROK_HOME, 'sessions')

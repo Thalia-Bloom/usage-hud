@@ -164,9 +164,9 @@ final class SmokeTest: XCTestCase {
     }
 
     func testAppInfoDeclaresVersion() {
-        XCTAssertEqual(AppInfo.marketingVersion, "1.3.7")
-        XCTAssertEqual(AppInfo.buildNumber, "18")
-        XCTAssertEqual(AppInfo.versionLine, "Usage HUD 1.3.7")
+        XCTAssertEqual(AppInfo.marketingVersion, "1.3.13")
+        XCTAssertEqual(AppInfo.buildNumber, "24")
+        XCTAssertEqual(AppInfo.versionLine, "Usage HUD 1.3.13")
         XCTAssertEqual(AppInfo.legalName, "Thalia Bloom")
         XCTAssertEqual(AppInfo.supportLine, "Updates and support: https://hud.thaliabloom.com/support/")
     }
@@ -384,6 +384,53 @@ final class SmokeTest: XCTestCase {
         XCTAssertEqual(snapshot.currentSession?.state, "expired")
         XCTAssertNil(snapshot.currentSession?.usedPct)
         XCTAssertEqual(snapshot.currentSession?.lastKnownUsedPct, 54)
+    }
+
+    func testUnknownAndForeignPoolAntigravityWindowsStayUnknown() throws {
+        let now = try XCTUnwrap(UsageInsights.parseDate("2026-07-13T12:00:00Z"))
+        let json = """
+        {
+          "schemaVersion": 2,
+          "provider": "gemini",
+          "capturedAt": "2026-07-13T11:59:00Z",
+          "windows": [
+            { "id": "3p-weekly", "label": "Claude/GPT (agy) weekly", "usedPct": 88,
+              "resetAt": "2026-07-19T00:42:59Z", "eventAt": "2026-07-13T11:59:00Z", "state": "live" },
+            { "id": "5h", "label": "Gemini 5h", "usedPct": 42,
+              "resetAt": "2026-07-12T00:00:00Z", "eventAt": "2026-07-13T11:59:00Z", "state": "unknown" }
+          ],
+          "contributors": [], "skills": [], "subagents": []
+        }
+        """
+        let decoded = try JSONDecoder().decode(UsageSnapshot.self, from: Data(json.utf8))
+        XCTAssertNil(decoded.week)
+        XCTAssertEqual(decoded.currentSession?.state, "unknown")
+        XCTAssertNil(decoded.currentSession?.usedPct)
+        XCTAssertNil(decoded.currentSession?.lastKnownUsedPct)
+        XCTAssertNil(decoded.currentSession?.displayUsedPct)
+
+        let cleaned = UsageStore.dropExpiredWindows(decoded, now: now)
+        XCTAssertEqual(cleaned.currentSession?.state, "unknown")
+        XCTAssertNil(cleaned.currentSession?.displayUsedPct)
+
+        let staleBudget = BudgetState(mode: "orange", modeLabel: "Conserve", weeklyUsedPct: 88,
+                                      weeklyResetLabel: nil, currentSessionUsedPct: nil,
+                                      allowedWork: [], subagentPolicy: nil, driverAlerts: [], updatedAt: nil)
+        let reading = try XCTUnwrap(StatusItemText.readings(providers: ["gemini"], snapshots: [cleaned],
+                                                            budgets: ["gemini": staleBudget], now: now).first)
+        XCTAssertNil(reading.weekUsed)
+        XCTAssertNil(reading.sessionUsed)
+        XCTAssertEqual(reading.mode, "unknown")
+
+        let cloud = ICloudUsageSnapshot.make(snapshots: [cleaned],
+                                             selection: ProviderSelection(connected: ["gemini"], shown: ["gemini"]),
+                                             mac: "Mini", now: now)
+        let cloudWindows = try XCTUnwrap(cloud.providers.first?.windows)
+        XCTAssertTrue(cloudWindows.allSatisfy { $0.state == .missing && $0.usedPct == nil })
+
+        let outOfRange = UsageSnapshot.WindowMetric(label: "Gemini weekly", usedPct: 120)
+        XCTAssertNil(outOfRange.usedPct)
+        XCTAssertNil(outOfRange.displayUsedPct)
     }
 
     func testSchemaV1WindowFieldsRemainFallbackWithoutWindowsArray() throws {

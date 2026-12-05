@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+// Spend one banked Codex reset, on the person's own tap in Usage HUD (r1154).
+// Usage: bloom-usage-codex-use-reset --tap --key IDEMPOTENCY_KEY [--credit CREDIT_ID]
+// The app makes a fresh key for every tap and runs this once; no schedule,
+// refresh or writer calls it. It asks the signed-in Codex CLI's app server
+// (`account/rateLimitResetCredit/consume`) and prints one JSON line:
+// {"outcome": "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed"} or {"error": "..."}.
+'use strict';
+const {spawn} = require('child_process');
+
+const args = process.argv.slice(2);
+const value = name => { const i = args.indexOf(name); return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : null; };
+const key = value('--key'), credit = value('--credit');
+const say = (out, code) => { process.stdout.write(JSON.stringify(out) + '\n'); process.exit(code); };
+if (!args.includes('--tap') || !key) say({error: 'This spends a banked reset; only a tap in Usage HUD runs it.'}, 2);
+
+const env = {...process.env};
+delete env.OPENAI_API_KEY;  // the CLI's own sign-in, never a metered key
+const child = spawn(process.env.CODEX_BIN || 'codex', ['app-server', '--listen', 'stdio://'], {env, stdio: ['pipe', 'pipe', 'ignore']});
+let buffer = '', done = false;
+const finish = (out, code) => { if (done) return; done = true; clearTimeout(timer); try { child.stdin.end(); child.kill('SIGTERM'); } catch (_) {} say(out, code); };
+const timer = setTimeout(() => finish({error: 'Codex did not answer in time.'}, 1), 20000);
+const send = v => child.stdin.write(JSON.stringify(v) + '\n');
+child.on('error', () => finish({error: 'Codex CLI not found.'}, 1));
+child.stdin.on('error', () => finish({error: 'Codex closed the connection.'}, 1));
+child.on('close', () => finish({error: 'Codex closed the connection.'}, 1));
+child.stdout.on('data', chunk => {
+  buffer += chunk;
+  if (buffer.length > 1024 * 1024) return finish({error: 'Codex answered too much.'}, 1);
+  let i;
+  while ((i = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
+    let r; try { r = JSON.parse(line); } catch (_) { continue; }
+    if (r.id === 1) {
+      if (r.error) return finish({error: 'Codex would not start.'}, 1);
+      send({method: 'initialized'});
+      send({id: 2, method: 'account/rateLimitResetCredit/consume', params: {creditId: credit, idempotencyKey: key}});
+    } else if (r.id === 2) {
+      const outcome = r.result && r.result.outcome;
+      if (r.error || typeof outcome !== 'string') return finish({error: (r.error && r.error.message) || 'Codex gave no answer.'}, 1);
+      return finish({outcome}, 0);
+    }
+  }
+});
+send({id: 1, method: 'initialize', params: {clientInfo: {name: 'usage_hud', version: '1.0'}}});

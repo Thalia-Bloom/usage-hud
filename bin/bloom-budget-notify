@@ -28,10 +28,18 @@ let scheduledHardExit = null;
 
 function read(p) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } }
 function statePath(file) { return path.join(STATE_DIR, file); }
+function formatPercent(value) {
+  if (!Number.isFinite(value)) return null;
+  const clamped = Math.max(0, value);
+  if (clamped > 0 && clamped < 1) return '<1%';
+  let whole = Math.round(clamped);
+  if (whole >= 100 && clamped < 100) whole = 99;
+  return `${whole}%`;
+}
 
 for (const p of PROVIDERS) {
   const cur = read(statePath(p.state));
-  if (!cur || !cur.mode) continue;
+  if (!cur || !cur.mode || !Object.prototype.hasOwnProperty.call(RANK, cur.mode)) continue;
 
   const marker = path.join(STATE_DIR, p.marker);
   const prev = read(marker) || {};
@@ -39,9 +47,12 @@ for (const p of PROVIDERS) {
 
   const direction = (RANK[cur.mode] ?? 0) > (RANK[prev.mode] ?? -1) ? 'tightened' : 'relaxed';
   const title = `${p.display} budget · ${SHORT[cur.mode] || cur.mode.toUpperCase()}`;
+  const weeklyText = typeof cur.weeklyUsedPct === 'number' ? formatPercent(cur.weeklyUsedPct) : null;
+  const sessionText = typeof cur.currentSessionUsedPct === 'number' ? formatPercent(cur.currentSessionUsedPct) : null;
+  const usageTail = weeklyText ? ` · weekly ${weeklyText}` : (sessionText ? ` · 5h ${sessionText}` : '');
   const body = prev.mode
-    ? `Mode ${direction}: ${prev.mode} → ${cur.mode}. ${cur.modeLabel || ''} · weekly ${Math.round(cur.weeklyUsedPct ?? 0)}%`
-    : `Now ${cur.modeLabel || cur.mode} · weekly ${Math.round(cur.weeklyUsedPct ?? 0)}%`;
+    ? `Mode ${direction}: ${prev.mode} → ${cur.mode}. ${cur.modeLabel || ''}${usageTail}`
+    : `Now ${cur.modeLabel || cur.mode}${usageTail}`;
   const sound = (cur.mode === 'red' || cur.mode === 'freeze') ? 'Sosumi' : 'Tink';
 
   armHardExit();
@@ -94,9 +105,11 @@ function maybeNotifyUnderuse() {
 function maybeNotifyProviderUnderuse(provider) {
   const target = utilizationTarget(provider);
   const usage = read(statePath(provider.usage));
-  const used = Number(usage?.week?.usedPct);
+  const weekState = String(usage?.week?.state || '').toLowerCase();
+  const rawUsed = usage?.week?.usedPct;
+  const used = rawUsed == null ? NaN : Number(rawUsed);
   const resetAt = usage?.week?.resetAt ? new Date(usage.week.resetAt) : null;
-  if (!usage || !Number.isFinite(used) || !resetAt || Number.isNaN(resetAt.getTime())) return;
+  if (!usage || weekState === 'expired' || weekState === 'unknown' || !Number.isFinite(used) || used < 0 || used > 100 || !resetAt || Number.isNaN(resetAt.getTime())) return;
 
   const hoursLeft = (resetAt.getTime() - Date.now()) / 3_600_000;
   if (hoursLeft <= 0 || hoursLeft > target.lookaheadHours) return;
@@ -110,7 +123,7 @@ function maybeNotifyProviderUnderuse(provider) {
 
   const left = Math.max(0, 100 - used);
   const title = provider.title;
-  const body = `${Math.round(left)}% left; target ${Math.round(target.targetPct)}% before reset ${usage.week.resetLabel || resetKey}. Route ${provider.lane} here.`;
+  const body = `${formatPercent(left) || '0%'} left; target ${Math.round(target.targetPct)}% before reset ${usage.week.resetLabel || resetKey}. Route ${provider.lane} here.`;
   armHardExit();
   execFile('osascript', ['-e', `display notification "${body.replace(/"/g, '\\"')}" with title "${title}" sound name "Tink"`], { timeout: NOTIFY_TIMEOUT_MS }, (err) => {
     if (err) return; // failed banner must not swallow the underuse alert — retry next tick

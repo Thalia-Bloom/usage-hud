@@ -149,7 +149,7 @@ enum UsageInsights {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> Date? {
-        if let iso = parseDate(resetAt) { return iso }
+        if let iso = parseDate(resetAt), iso.timeIntervalSince1970 >= 1_577_836_800 { return iso }
         guard let resetLabel else { return nil }
         return parseResetLabel(resetLabel, now: now, calendar: calendar)
     }

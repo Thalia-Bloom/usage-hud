@@ -474,7 +474,7 @@ private struct LanesSettingsPane: View {
             } header: {
                 Text("Reset pings")
             } footer: {
-                Text("One silent banner when a window you used up is confirmed back. Keep Usage HUD running. The bell on each lane in the panel turns these on too.")
+                Text("One silent banner when a weekly window resets, a busy short window clears, or a banked reset changes. Keep Usage HUD running. The bell on each lane in the panel turns these on too.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

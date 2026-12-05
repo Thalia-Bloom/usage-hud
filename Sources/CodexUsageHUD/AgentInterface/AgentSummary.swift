@@ -636,7 +636,10 @@ extension AgentSummary {
 
     static func round1(_ value: Double) -> Double {
         guard value.isFinite else { return 0 }
-        return (value * 10).rounded() / 10
+        let clamped = max(0, value)
+        if clamped > 0 && clamped < 0.1 { return 0.1 }
+        let rounded = (clamped * 10).rounded() / 10
+        return rounded >= 100 && clamped < 100 ? 99.9 : rounded
     }
 
     static func isoString(_ date: Date) -> String {
@@ -761,7 +764,12 @@ struct AgentRoomAdvice: Codable, Equatable, Sendable {
     }
 
     static func formatPercent(_ value: Double) -> String {
-        value.rounded() == value ? "\(Int(value))%" : String(format: "%.1f%%", value)
+        guard value.isFinite else { return "--" }
+        let clamped = max(0, value)
+        if clamped > 0 && clamped < 0.1 { return "<0.1%" }
+        let rounded = (clamped * 10).rounded() / 10
+        let safe = rounded >= 100 && clamped < 100 ? 99.9 : rounded
+        return safe.rounded() == safe ? "\(Int(safe))%" : String(format: "%.1f%%", safe)
     }
 }
 

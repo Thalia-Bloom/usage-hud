@@ -8,6 +8,7 @@ enum BundledHelpers {
         "bloom-budget-update",
         "bloom-node",
         "bloom-usage-capture.sh",
+        "bloom-usage-codex-use-reset",
         "bloom-usage-fetch-claude-official",
         "bloom-usage-statusline-tap",
         "bloom-usage-write-claude",

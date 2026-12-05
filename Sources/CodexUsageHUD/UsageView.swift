@@ -520,8 +520,9 @@ private struct ResetsSection: View {
     var body: some View {
         let visible = presentationSorted(UsageInsights.visibleProviderOrder(snapshots: state.snapshots, budgets: state.budgets))
         let items = ResetRadar.items(snapshots: state.snapshots, visibleProviders: visible, marks: resetMemory.marks)
-        if !items.isEmpty {
-            let availableCount = items.filter { $0.kind == .available }.count
+        let banked = BankedDisplay.rows(snapshots: state.snapshots, visibleProviders: visible)
+        if !items.isEmpty || !banked.isEmpty {
+            let availableCount = items.filter { $0.kind == .available }.count + banked.reduce(0) { $0 + $1.banked }
             let useSoonCount = items.filter { $0.kind == .useSoon }.count
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -558,6 +559,13 @@ private struct ResetsSection: View {
                             .truncationMode(.tail)
                     }
                 }
+                if !banked.isEmpty {
+                    BankedRows(rows: banked, useReset: { UseResetFlow.confirm(row: $0, state: state) })
+                        .padding(.top, items.isEmpty ? 0 : 2)
+                        .overlay(alignment: .top) {
+                            if !items.isEmpty { Rectangle().fill(HUD.hairSoft).frame(height: 0.5).offset(y: -3) }
+                        }
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -565,7 +573,7 @@ private struct ResetsSection: View {
             .background(HUD.cardFill)
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(HUD.cardStroke, lineWidth: 0.5))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .contain)
         }
     }
 
@@ -582,6 +590,73 @@ private struct ResetsSection: View {
         case .available: return HUD.go
         case .useSoon: return HUD.watch
         case .upcoming: return HUD.ink2
+        }
+    }
+}
+
+/// Banked resets and credits per subscription, under the Resets list. A lane
+/// that reports none says so; an old reading says how old (BankedDisplay).
+private struct BankedRows: View {
+    let rows: [BankedDisplay.Row]
+    var useReset: (BankedDisplay.Row) -> Void = { _ in }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Banked")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(HUD.ink3)
+            ForEach(rows) { row in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Circle()
+                        .fill(row.banked > 0 ? HUD.go : HUD.ink3.opacity(0.5))
+                        .frame(width: 6, height: 6)
+                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 3 }
+                    Text(row.name)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HUD.ink)
+                    Spacer(minLength: 6)
+                    Text(row.credits.isEmpty ? row.resets : row.detail)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(row.old ? HUD.watch : row.banked > 0 ? HUD.go : HUD.ink2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .help(row.credits.isEmpty ? row.resets : row.detail)
+                ForEach(row.items) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(item.title)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(HUD.ink2)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        Text(item.detail)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(item.soon ? HUD.watch : HUD.ink3)
+                            .lineLimit(1)
+                    }
+                    .padding(.leading, 13)
+                }
+                // More the provider reports (r1154): a locked line, credits, shares, news.
+                ForEach(row.lines, id: \.self) { line in
+                    Text(line.text)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(line.warn ? HUD.watch : HUD.ink2)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 13)
+                        .help(line.text)
+                }
+                if row.canUseReset {
+                    Button("Use a reset…") { useReset(row) }
+                        .controlSize(.small)
+                        .padding(.leading, 13)
+                        .help("Spend one banked Codex reset. Asks first.")
+                        .accessibilityHint("Opens a message box before anything is spent")
+                }
+            }
         }
     }
 }
@@ -1491,13 +1566,20 @@ enum LaneSpeech {
         }
     }
 
+    static func spokenPercent(_ value: Double) -> String {
+        let text = formatPercent(value)
+        if text == "<1%" { return "less than 1 percent" }
+        if text.hasSuffix("%") { return "\(text.dropLast()) percent" }
+        return text
+    }
+
     static func lane(name: String, pace: LanePace, resetSpoken: String?, freshness: LaneFreshness?) -> String {
         var parts = [name]
         if let used = pace.used, used.isFinite {
-            let pct = Int(used.rounded())
+            let pct = spokenPercent(used)
             parts.append(pace.historical || freshness?.isOld == true
-                         ? "last reading \(pct) percent of \(windowName(pace.windowTag)) used"
-                         : "\(pct) percent of \(windowName(pace.windowTag)) used")
+                         ? "last reading \(pct) of \(windowName(pace.windowTag)) used"
+                         : "\(pct) of \(windowName(pace.windowTag)) used")
         } else {
             parts.append("no reading")
         }
@@ -1510,7 +1592,7 @@ enum LaneSpeech {
     static func fable(_ display: FableDisplay.Result, week: UsageSnapshot.WindowMetric?) -> String {
         var parts = ["Fable"]
         if let used = display.usedPct {
-            parts.append("\(Int(used.rounded())) percent of weekly limit used")
+            parts.append("\(spokenPercent(used)) of weekly limit used")
             if let reset = laneResetSpoken(week?.resetLabel, week?.resetAt) { parts.append("resets \(reset)") }
         } else {
             parts.append("no reading yet")
@@ -2116,14 +2198,14 @@ private struct DriverRow: View {
     let percent: Double; let color: Color; let label: String; let note: String?
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Text("\(Int(percent.rounded()))%")
+            Text(formatPercent(percent))
                 .font(.system(size: 11.5, weight: .heavy, design: .monospaced))
                 .foregroundStyle(color).frame(width: 34, alignment: .leading)
             Text(label).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(HUD.ink)
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
-        .help(note?.isEmpty == false ? note! : "\(Int(percent.rounded()))% of recent usage: \(label)")
+        .help(note?.isEmpty == false ? note! : "\(formatPercent(percent)) of recent usage: \(label)")
     }
 }
 

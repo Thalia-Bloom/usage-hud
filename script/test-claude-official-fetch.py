@@ -183,6 +183,11 @@ def test_api_mode_parses_fixture_into_expected_shape() -> None:
             "usedCredits": 0.0,
             "monthlyLimit": None,
         }
+        # r1151: the endpoint has no banked resets; its credits are extra usage.
+        assert snapshot["banked"]["resets"] is None
+        assert snapshot["banked"]["credits"]["kind"] == "extra-usage"
+        assert snapshot["banked"]["credits"]["enabled"] is False
+        assert snapshot["banked"]["checkedAt"] == snapshot["capturedAt"]
 
         status = json.loads((state / "claude-official-status.json").read_text())
         assert status["status"] == "ok"
@@ -369,8 +374,9 @@ def test_api_mode_clears_stale_pty_contributors() -> None:
         snapshot = json.loads((state / "claude-usage.json").read_text())
         assert snapshot["contributors"] == []
         assert snapshot["officialUsage"]["contributorsNote"] == (
-            "Driver breakdown is not part of the usage endpoint; Claude Code "
-            "computes it from a local transcript scan."
+            "The usage endpoint splits the week by surface (Claude Code, Chats, "
+            "Cowork, Other) in reported.breakdown; drivers inside Claude Code "
+            "come from a local transcript scan."
         )
 
 
@@ -1106,6 +1112,37 @@ def test_manual_refresh_bypasses_failure_cooldown_but_keeps_429_cooldown() -> No
         assert held.returncode == 0 and "cooldown" in held.stdout
 
 
+
+def test_api_mode_reports_what_the_endpoint_gives_beyond_windows() -> None:
+    """r1154: every top-level slot and whether it is empty, plain contents of
+    slots the HUD does not show yet (no ids or emails), credits from spend,
+    Fable's share, the week by surface, and the 5-hour slot when limits[] has none."""
+    module = load_module()
+    body = {
+        "limits": [{"kind": "weekly_all", "percent": 12, "resets_at": "2026-11-25T23:00:00+00:00"}],
+        "five_hour": {"utilization": 40.0, "resets_at": "2026-11-20T02:00:00+00:00"},
+        "seven_day": {"utilization": 12.0, "locked_reason": None},
+        "promo_credits": {"amount": 500, "account_uuid": "made-up-0000", "contact": "someone@example.com", "expires_at": "2026-12-01"},
+        "tangelo": None, "pace": [],
+        "spend": {"enabled": True, "balance": {"amount_minor": 1250, "currency": "USD", "exponent": 2}, "auto_reload": {"enabled": True}},
+        "weekly_scoped_shares": [{"limit_index": 1, "used_percent_of_weekly": 3, "allowance_percent_of_weekly": 50}],
+        "seven_day_breakdown": {"window_started_at": "2026-11-18T23:00:00+00:00",
+                                "rows": [{"key": "claude_code", "display_name": "Claude Code", "percent": 100, "percent_of_limit": 12}]},
+    }
+    payload = module.build_api_payload(body, datetime(2026, 11, 19, 21, 0, tzinfo=timezone.utc))
+    reported = payload["reported"]
+    assert reported["slots"]["tangelo"] is False and reported["slots"]["pace"] is False and reported["slots"]["promo_credits"] is True
+    assert set(reported["values"]) == {"promo_credits"}, reported["values"]
+    words = reported["values"]["promo_credits"]
+    assert "500" in words and "made-up" not in words and "@" not in words and "(hidden)" in words, words
+    assert reported["credits"] == {"enabled": True, "balance": {"minor": 1250, "unit": "USD", "decimals": 2}, "autoReload": True, "canBuy": None}
+    assert reported["fableShare"] == {"used": 3, "allowance": 50}
+    assert reported["breakdown"]["rows"] == [{"name": "Claude Code", "share": 100, "ofLimit": 12}]
+    assert reported["lockedReason"] is None
+    assert payload["currentSession"]["usedPct"] == 40.0, "the 5-hour slot fills in when limits[] leaves it out"
+
+
+
 TESTS = [
     test_api_mode_parses_fixture_into_expected_shape,
     test_api_mode_other_weekly_scoped_names_become_skills,
@@ -1138,6 +1175,7 @@ TESTS = [
     test_api_mode_skips_while_shared_cooldown_is_active,
     test_credential_falls_back_to_service_only_and_credentials_file_and_detects_lock,
     test_manual_refresh_bypasses_failure_cooldown_but_keeps_429_cooldown,
+    test_api_mode_reports_what_the_endpoint_gives_beyond_windows,
 ]
 
 

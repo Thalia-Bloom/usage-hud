@@ -54,6 +54,10 @@ const QUOTA_HISTORY = path.join(PROBE_STATE_DIR, 'gemini-quota-history.jsonl');
 const AGY_BIN = resolveAgyBin();
 
 const HOUR_MS = 60 * 60 * 1000;
+// Antigravity returns Unix epoch zero ("1970-01-01T00:00:00Z") for untouched
+// pools whose window has not started yet. Reject pre-2020 sentinel timestamps
+// so they never render as Dec 31 1969 or trip expired-bucket refreshes.
+const MIN_VALID_RESET_MS = Date.UTC(2020, 0, 1);
 const DAILY_SPAWN_CAP = Math.max(1, numberEnv('BLOOM_AGY_PROBE_DAILY_CAP', 48));
 const FORCED_DAILY_CAP = numberEnv('BLOOM_AGY_PROBE_FORCED_DAILY_CAP', 16);
 const SPAWN_AFTER_MS = numberEnv('BLOOM_AGY_SPAWN_AFTER_MS', Math.round(24 * HOUR_MS / DAILY_SPAWN_CAP));
@@ -80,16 +84,11 @@ async function main() {
     const now = Date.now();
     const checkedAt = new Date(now).toISOString();
     const cached = readCachedQuota();
-    const cacheAge = cached ? now - Date.parse(cached.capturedAt) : Infinity;
+    const measured = cached ? Date.parse(cached.capturedAt) : NaN;
+    const cacheAge = measured <= now ? now - measured : Infinity;
     const probeState = readProbeState();
     const lastAttemptMs = Date.parse(probeState.lastAttemptAt || '');
-    const hasExpiredBucket = Boolean(
-      cached && cached.quota && Array.isArray(cached.quota.groups) &&
-      cached.quota.groups.some((g) => Array.isArray(g.buckets) && g.buckets.some((b) => {
-        const t = Date.parse(b.resetTime || '');
-        return Number.isFinite(t) && t <= now;
-      }))
-    );
+    const hasExpiredBucket = hasNewlyExpiredBucket(cached, now);
     const expiredRefreshDue = hasExpiredBucket && (!Number.isFinite(lastAttemptMs) || (now - lastAttemptMs >= 2 * 60 * 1000));
 
     // Called at statusline frequency: with a recent quota on disk, do nothing.
@@ -402,18 +401,22 @@ function parseQuotaOutput(text) {
   }
   const data = parsed && parsed.command && parsed.command.data;
   if (data && Array.isArray(data.groups)) {
-    const groups = data.groups.map((group) => ({
+    const groups = data.groups.filter(group => group && typeof group === 'object').map((group) => ({
       displayName: String(group.name || group.displayName || 'Antigravity'),
       description: group.description || undefined,
-      buckets: (Array.isArray(group.buckets) ? group.buckets : []).map((bucket) => ({
-        bucketId: bucket.id || bucket.bucketId || undefined,
-        name: bucket.name || undefined,
-        window: normalizeWindow(bucket.window),
-        remainingFraction: clampFraction(bucket.remaining_fraction != null ? bucket.remaining_fraction : bucket.remainingFraction),
-        resetTime: bucket.reset_time || bucket.resetTime || null
-      })).filter((bucket) => bucket.remainingFraction != null)
+      buckets: (Array.isArray(group.buckets) ? group.buckets : []).filter(bucket => bucket && typeof bucket === 'object').map((bucket) => {
+        const reset = classifyResetTime(bucket.reset_time ?? bucket.resetTime);
+        return {
+          bucketId: bucket.id || bucket.bucketId || undefined,
+          name: bucket.name || undefined,
+          window: normalizeWindow(bucket.window),
+          remainingFraction: validFraction(bucket.remaining_fraction ?? bucket.remainingFraction),
+          resetTime: reset.resetTime,
+          invalidResetTime: reset.invalid
+        };
+      }).filter((bucket) => bucket.window && bucket.remainingFraction != null && !bucket.invalidResetTime).map(({ invalidResetTime, ...bucket }) => bucket)
     })).filter((group) => group.buckets.length);
-    return groups.length ? { groups, source: SOURCE } : null;
+    return { groups, source: SOURCE };
   }
   const textBody = parsed && typeof parsed.response === 'string' ? parsed.response : raw;
   return parseQuotaText(textBody);
@@ -424,16 +427,19 @@ function parseQuotaText(text) {
   for (const line of String(text || '').split(/\r?\n/)) {
     const cols = line.split('\t').map((col) => col.trim());
     if (cols.length < 4) continue;
-    const pct = Number(String(cols[2]).replace('%', ''));
-    if (!Number.isFinite(pct)) continue;
+    if (!/^\d+(?:\.\d+)?%$/.test(cols[2])) continue;
+    const remaining = validFraction(Number.parseFloat(cols[2]) / 100);
+    const window = normalizeWindow(cols[1]);
+    const reset = classifyResetTime(cols[3] === '-' ? null : cols[3]);
+    if (remaining == null || !window || reset.invalid) continue;
     groups.push({
       displayName: cols[0],
       buckets: [{
-        bucketId: `${slug(cols[0])}-weekly`,
+        bucketId: `${slug(cols[0])}-${window}`,
         name: cols[1],
-        window: /5\s*h|five/i.test(cols[1]) ? '5h' : 'week',
-        remainingFraction: clampFraction(pct / 100),
-        resetTime: cols[3] || null
+        window,
+        remainingFraction: remaining,
+        resetTime: reset.resetTime
       }]
     });
   }
@@ -441,15 +447,59 @@ function parseQuotaText(text) {
 }
 
 function normalizeWindow(value) {
-  const text = String(value || '').toLowerCase();
-  if (/^5h$|five|5_hour|5-hour|hour/.test(text)) return '5h';
-  return 'week';
+  const text = String(value || '').toLowerCase().replace(/[_-]+/g, ' ');
+  if (/\b(?:5|five)[\s_-]*(?:h|hours?)\b/.test(text)) return '5h';
+  if (/\bweek(?:ly)?\b/.test(text)) return 'week';
+  return null;
 }
 
-function clampFraction(value) {
+function validFraction(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null;
   const n = Number(value);
-  if (!Number.isFinite(n)) return null;
-  return Math.max(0, Math.min(1, n));
+  return Number.isFinite(n) && n >= 0 && n <= 1 ? n : null;
+}
+
+function usedPercent(remaining) {
+  const used = 100 * (1 - remaining);
+  if (used === 100 && remaining > 0) return 100 - Number.EPSILON * 100;
+  const tidy = Number(used.toFixed(10));
+  return tidy === 0 || tidy === 100 ? used : tidy;
+}
+
+function classifyResetTime(value) {
+  if (value == null || String(value).trim() === '') return { resetTime: null, invalid: false };
+  const ms = Date.parse(value);
+  if (ms === 0) return { resetTime: null, invalid: false };
+  if (!Number.isFinite(ms) || ms < MIN_VALID_RESET_MS) return { resetTime: null, invalid: true };
+  return { resetTime: value, invalid: false };
+}
+
+function validResetTime(value) {
+  return classifyResetTime(value).resetTime;
+}
+
+function formatDisplayPercent(value) {
+  if (!Number.isFinite(value)) return '--';
+  const clamped = Math.max(0, value);
+  if (clamped > 0 && clamped < 1) return '<1%';
+  let whole = Math.round(clamped);
+  if (whole >= 100 && clamped < 100) whole = 99;
+  return `${whole}%`;
+}
+
+function hasNewlyExpiredBucket(cached, now) {
+  if (!cached || !cached.quota || !Array.isArray(cached.quota.groups)) return false;
+  const capturedAtMs = Date.parse(cached.capturedAt || '');
+  return cached.quota.groups.some((g) => Array.isArray(g?.buckets) && g.buckets.some((b) => {
+    const resetIso = validResetTime(b?.resetTime);
+    if (!resetIso) return false;
+    const t = Date.parse(resetIso);
+    if (!(Number.isFinite(t) && t <= now)) return false;
+    // Only fast-refresh when the reset boundary passed AFTER cached.capturedAt.
+    // If a provider still returns a past reset timestamp after we already probed,
+    // fall back to the normal 30-minute cadence instead of burning the daily cap.
+    return !Number.isFinite(capturedAtMs) || capturedAtMs < t;
+  }));
 }
 
 function probeEnv(env) {
@@ -478,31 +528,31 @@ function readCachedQuota() {
 
 function writeSnapshot(quota, quotaAt, capturedAt, health, source) {
   const buckets = [];
-  for (const group of quota.groups || []) {
-    for (const bucket of group.buckets || []) {
-      const window = bucket.window === '5h' ? '5h' : 'week';
+  for (const group of Array.isArray(quota.groups) ? quota.groups : []) {
+    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+      const window = normalizeWindow(bucket?.window);
+      const remaining = validFraction(bucket?.remainingFraction);
+      if (!window || remaining == null) continue;
+      const reset = classifyResetTime(bucket.resetTime);
+      const resetAt = reset.resetTime;
+      if (health.verdict !== 'fresh' || reset.invalid || (!resetAt && remaining !== 1) || (resetAt && Date.parse(resetAt) <= Date.now())) continue;
+      const role = bucketRole(group.displayName, bucket.bucketId);
       buckets.push({
         group: group.displayName || 'Antigravity',
         id: bucket.bucketId || `${group.displayName}-${window}`,
+        role,
         window,
-        remainingFraction: bucket.remainingFraction != null ? Number(bucket.remainingFraction) : 1,
-        usedPct: round1((1 - Number(bucket.remainingFraction != null ? bucket.remainingFraction : 1)) * 100),
-        resetAt: bucket.resetTime || null,
-        label: `${shortGroup(group.displayName)} ${window === '5h' ? '5h' : 'weekly'}`
+        remainingFraction: remaining,
+        usedPct: usedPercent(remaining),
+        resetAt,
+        label: `${role === 'gemini' ? 'Gemini' : role === 'claude-gpt' ? 'Claude/GPT (agy)' : group.displayName || 'Antigravity'} ${window === '5h' ? '5h' : 'weekly'}`
       });
     }
   }
 
-  const weekly = buckets.filter((b) => b.window === 'week').sort((a, b) => b.usedPct - a.usedPct);
-  const fiveHour = buckets.filter((b) => b.window === '5h').sort((a, b) => b.usedPct - a.usedPct);
-  // The row is named "Gemini" — it must read the Gemini-models pool, not
-  // whichever pool (e.g. "Claude and GPT models" via Antigravity) happens to
-  // be fullest. Fall back to the fullest bucket only when no Gemini group
-  // reported a bucket for that window at all. Full inventory (every pool)
-  // stays visible in pools/contributors/skills/extraUsage regardless.
-  const isGeminiBucket = (b) => /gemini/i.test(b.group || '');
-  const week = weekly.find(isGeminiBucket) || weekly[0];
-  const session = fiveHour.find(isGeminiBucket) || fiveHour[0];
+  const primary = buckets.filter(b => b.role === 'gemini').sort((a, b) => b.usedPct - a.usedPct);
+  const week = primary.find(b => b.window === 'week');
+  const session = primary.find(b => b.window === '5h');
   const sourceLabel = source || SOURCE;
 
   const snapshot = pruneUndefined({
@@ -518,7 +568,7 @@ function writeSnapshot(quota, quotaAt, capturedAt, health, source) {
     updatedAt: quotaAt,
     eventAt: quotaAt,
     capturedAt,
-    extraUsage: buckets.length ? buckets.map((b) => `${b.label} ${b.usedPct}%`).join(' · ') : undefined,
+    extraUsage: buckets.length ? buckets.map((b) => `${b.label} ${formatDisplayPercent(b.usedPct)}`).join(' · ') : undefined,
     week: week ? {
       label: week.label,
       usedPct: week.usedPct,
@@ -536,7 +586,7 @@ function writeSnapshot(quota, quotaAt, capturedAt, health, source) {
     contributors: buckets.map((b) => ({
       label: b.label,
       percent: b.usedPct,
-      note: `Resets ${shortLabel(b.resetAt) || 'unknown'} · ${b.group}`
+      note: b.resetAt ? `Resets ${shortLabel(b.resetAt) || 'unknown'} · ${b.group}` : `${b.usedPct === 0 ? 'Not started' : 'Reset unknown'} · ${b.group}`
     })),
     skills: buckets.map((b) => ({ name: b.label, percent: b.usedPct })),
     subagents: [],
@@ -544,18 +594,10 @@ function writeSnapshot(quota, quotaAt, capturedAt, health, source) {
     // the panel's schema-v2 decoder lands on the same buckets the v1
     // week/currentSession fields already use. Full inventory
     // stays in pools/contributors/skills/extraUsage.
-    windows: [
-      session && {
-        id: '5h', label: session.label, usedPct: session.usedPct,
-        resetAt: session.resetAt, eventAt: quotaAt,
-        state: session.resetAt && Date.parse(session.resetAt) <= Date.now() ? 'expired' : 'live'
-      },
-      week && {
-        id: 'week', label: week.label, usedPct: week.usedPct,
-        resetAt: week.resetAt, eventAt: quotaAt,
-        state: week.resetAt && Date.parse(week.resetAt) <= Date.now() ? 'expired' : 'live'
-      }
-    ].filter(Boolean),
+    windows: [['5h', session], ['week', week]].map(([id, b]) => b
+      ? pruneUndefined({ id, label: b.label, usedPct: b.usedPct, resetAt: b.resetAt || undefined, resetLabel: b.resetAt ? shortLabel(b.resetAt) : undefined, eventAt: quotaAt, state: 'live' })
+      : { id, label: id === 'week' ? 'Gemini weekly' : 'Gemini 5h', eventAt: quotaAt, state: 'unknown',
+          reason: 'Waiting for a current Antigravity reading for this Gemini window.' }),
     antigravity: { capturedAt: quotaAt, quota },
     health,
     sourcePath: PROBE_LOG
@@ -565,14 +607,17 @@ function writeSnapshot(quota, quotaAt, capturedAt, health, source) {
 
 function appendQuotaHistory(quota, at) {
   const pools = [];
+  const now = Date.now();
   for (const group of quota.groups || []) {
     for (const bucket of group.buckets || []) {
-      if (bucket.remainingFraction == null) continue;
+      const remaining = validFraction(bucket.remainingFraction), window = normalizeWindow(bucket.window);
+      const reset = classifyResetTime(bucket.resetTime);
+      if (remaining == null || !window || reset.invalid || (!reset.resetTime && remaining !== 1) || (reset.resetTime && Date.parse(reset.resetTime) <= now)) continue;
       pools.push(pruneUndefined({
-        id: poolId(group.displayName),
-        window: bucket.window === '5h' ? '5h' : 'week',
-        usedPct: round1((1 - Number(bucket.remainingFraction)) * 100),
-        resetAt: bucket.resetTime || undefined
+        id: bucketRole(group.displayName, bucket.bucketId),
+        window,
+        usedPct: usedPercent(remaining),
+        resetAt: reset.resetTime || undefined
       }));
     }
   }
@@ -586,13 +631,13 @@ function appendQuotaHistory(quota, at) {
 function poolRows(buckets) {
   const rows = [];
   for (const b of buckets.filter((item) => item.window === 'week')) {
-    const id = poolId(b.group);
+    const id = b.role;
     if (rows.some((row) => row.id === id)) continue;
     rows.push({
       id,
       name: b.group,
       window: 'week',
-      remainingFraction: Math.round(b.remainingFraction * 10000) / 10000,
+      remainingFraction: b.remainingFraction,
       usedPct: b.usedPct,
       resetAt: b.resetAt || undefined
     });
@@ -600,9 +645,11 @@ function poolRows(buckets) {
   return rows.length ? rows : undefined;
 }
 
-function poolId(name) {
-  if (/claude|gpt/i.test(name || '')) return 'claude-gpt';
-  if (/gemini/i.test(name || '')) return 'gemini';
+function bucketRole(name, id) {
+  if (/^3p-(5h|week|weekly)$/i.test(id || '')) return 'claude-gpt';
+  if (/^gemini-(5h|week|weekly)$/i.test(id || '')) return 'gemini';
+  if (/^claude (?:and|&) gpt(?: models)?$/i.test(name || '')) return 'claude-gpt';
+  if (/^gemini(?: models)?$/i.test(name || '')) return 'gemini';
   return slug(name || 'antigravity');
 }
 
@@ -618,13 +665,6 @@ function siblingBin(name) {
     try { if (fs.existsSync(candidate)) return candidate; } catch (_) {}
   }
   return path.join(HOME, '.local', 'bin', name);
-}
-
-function shortGroup(name) {
-  if (!name) return 'Antigravity';
-  if (/gemini/i.test(name)) return 'Gemini';
-  if (/claude|gpt/i.test(name)) return 'Claude/GPT (agy)';
-  return name;
 }
 
 function shortLabel(iso) {
@@ -742,12 +782,8 @@ function integer(value, fallback) {
   return Number.isFinite(n) ? Math.trunc(n) : fallback;
 }
 
-function round1(value) {
-  return Math.round(Number(value) * 10) / 10;
-}
-
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-module.exports = { parseQuotaOutput, spawnGate, backoffMs, localDate, SPAWN_AFTER_MS, STALE_AFTER_MS };
+module.exports = { parseQuotaOutput, spawnGate, backoffMs, localDate, validResetTime, hasNewlyExpiredBucket, SPAWN_AFTER_MS, STALE_AFTER_MS };

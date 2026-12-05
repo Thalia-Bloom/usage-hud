@@ -27,4 +27,9 @@ final class DateParsingTests: XCTestCase {
         XCTAssertNil(UsageInsights.parseDate(""))
         XCTAssertNil(UsageInsights.parseDate("not a date"))
     }
+
+    func testEpochZeroResetDateIsIgnored() {
+        XCTAssertNil(UsageInsights.resetDate(resetAt: "1970-01-01T00:00:00Z", resetLabel: nil))
+        XCTAssertNotNil(UsageInsights.resetDate(resetAt: "2026-12-03T07:04:33Z", resetLabel: nil))
+    }
 }

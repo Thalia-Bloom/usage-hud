@@ -138,6 +138,8 @@ enum StatusItemText {
             let mode: String
             if provider == "local" {
                 mode = "local"
+            } else if week == nil && session == nil {
+                mode = "unknown"
             } else {
                 mode = budgets[provider]?.mode
                     ?? (week ?? session).map { BudgetEvaluator.fallbackModeFromHeadroom(max(0, 100 - $0)) }

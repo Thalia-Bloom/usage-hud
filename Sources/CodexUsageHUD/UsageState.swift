@@ -80,13 +80,24 @@ struct UsageSnapshot: Identifiable, Decodable, Sendable {
             self.state = state
             self.reason = reason
             self.capturedAt = capturedAt
-            if ["expired", "unknown"].contains(state?.lowercased() ?? "") {
+            let validUsed = Self.validPercent(usedPct)
+            let validLastKnown = Self.validPercent(lastKnownUsedPct)
+            switch state?.lowercased() ?? "" {
+            case "unknown":
                 self.usedPct = nil
-                self.lastKnownUsedPct = lastKnownUsedPct ?? usedPct
-            } else {
-                self.usedPct = usedPct
-                self.lastKnownUsedPct = lastKnownUsedPct
+                self.lastKnownUsedPct = nil
+            case "expired":
+                self.usedPct = nil
+                self.lastKnownUsedPct = validLastKnown ?? validUsed
+            default:
+                self.usedPct = validUsed
+                self.lastKnownUsedPct = validLastKnown
             }
+        }
+
+        private static func validPercent(_ value: Double?) -> Double? {
+            guard let value, value.isFinite, value >= 0, value <= 100 else { return nil }
+            return value
         }
 
         init(from decoder: Decoder) throws {
@@ -101,11 +112,15 @@ struct UsageSnapshot: Identifiable, Decodable, Sendable {
             state = try values.decodeIfPresent(String.self, forKey: .state)
             reason = try values.decodeIfPresent(String.self, forKey: .reason)
             capturedAt = try values.decodeIfPresent(String.self, forKey: .capturedAt)
-            let decodedUsedPct = try values.decodeIfPresent(Double.self, forKey: .usedPct)
-            if ["expired", "unknown"].contains(state?.lowercased() ?? "") {
+            let decodedUsedPct = Self.validPercent(try values.decodeIfPresent(Double.self, forKey: .usedPct))
+            switch state?.lowercased() ?? "" {
+            case "unknown":
+                usedPct = nil
+                lastKnownUsedPct = nil
+            case "expired":
                 usedPct = nil
                 lastKnownUsedPct = decodedUsedPct
-            } else {
+            default:
                 usedPct = decodedUsedPct
                 lastKnownUsedPct = nil
             }
@@ -213,6 +228,14 @@ struct UsageSnapshot: Identifiable, Decodable, Sendable {
     /// Prepaid credits the provider draws on after the plan's own limit runs
     /// out (Codex reports these beside its rate limits).
     var credits: Credits? = nil
+    /// Banked resets and credits the provider reports for this subscription
+    /// (BankedResets.swift). Nil means the lane reports none.
+    var banked: Banked? = nil
+    /// What the provider reports beyond its windows (ProviderExtras.swift, r1154).
+    var reported: Reported? = nil
+    /// Antigravity quota groups (`gemini-usage.json`) for sub-pool reset watches (r2321).
+    var antigravity: Antigravity? = nil
+    var pools: [QuotaPool]? = nil
 
     struct Credits: Decodable, Sendable, Equatable {
         var hasCredits: Bool?
@@ -220,12 +243,46 @@ struct UsageSnapshot: Identifiable, Decodable, Sendable {
         var balance: Double?
     }
 
+    struct Antigravity: Decodable, Sendable {
+        var capturedAt: String?
+        var quota: Quota?
+
+        struct Quota: Decodable, Sendable {
+            var groups: [Group]?
+        }
+
+        struct Group: Decodable, Sendable {
+            var id: String?
+            var displayName: String?
+            var buckets: [Bucket]?
+        }
+
+        struct Bucket: Decodable, Sendable {
+            var bucketId: String?
+            var id: String?
+            var window: String?
+            var remainingFraction: Double?
+            var resetTime: String?
+            var resetAt: String?
+        }
+    }
+
+    struct QuotaPool: Decodable, Sendable {
+        var id: String?
+        var role: String?
+        var name: String?
+        var window: String?
+        var remainingFraction: Double?
+        var usedPct: Double?
+        var resetAt: String?
+    }
+
     enum CodingKeys: String, CodingKey {
         case schemaVersion, provider, displayName, source, sourceKind, confidence, confidenceNote
         case updatedAt, capturedAt, eventAt, session
         case currentSession, week, weekFable, windows, contributors, skills, subagents, extraUsage
         case sourcePath, providerHealth, officialUsageStatus, health, rateLimitExpired, rateLimitExpiredAt
-        case credits
+        case credits, banked, reported, antigravity, pools
     }
 
     init(
@@ -298,6 +355,10 @@ struct UsageSnapshot: Identifiable, Decodable, Sendable {
         eventAt = try values.decodeIfPresent(String.self, forKey: .eventAt)
         session = try values.decodeIfPresent(SessionMetrics.self, forKey: .session)
         credits = try? values.decodeIfPresent(Credits.self, forKey: .credits)
+        banked = try? values.decodeIfPresent(Banked.self, forKey: .banked)
+        reported = try? values.decodeIfPresent(Reported.self, forKey: .reported)
+        antigravity = try? values.decodeIfPresent(Antigravity.self, forKey: .antigravity)
+        pools = try? values.decodeIfPresent([QuotaPool].self, forKey: .pools)
         let legacyCurrentSession = try values.decodeIfPresent(WindowMetric.self, forKey: .currentSession)
         let legacyWeek = try values.decodeIfPresent(WindowMetric.self, forKey: .week)
         let legacyWeekFable = try values.decodeIfPresent(WindowMetric.self, forKey: .weekFable)
@@ -325,9 +386,18 @@ struct UsageSnapshot: Identifiable, Decodable, Sendable {
 
     private enum WindowRole { case session, week, fableWeek }
 
+    static func isForeignPoolWindow(_ window: WindowMetric, provider: String) -> Bool {
+        guard provider.lowercased() == "gemini" else { return false }
+        let id = window.id?.lowercased() ?? ""
+        let label = window.label?.lowercased() ?? ""
+        let text = "\(id) \(label)"
+        return id.hasPrefix("3p-") || text.contains("claude") || text.contains("gpt")
+    }
+
     private static func preferredWindow(in windows: [WindowMetric], provider: String, role: WindowRole) -> WindowMetric? {
         let providerKey = provider.lowercased()
         return windows.compactMap { window -> (WindowMetric, Int)? in
+            guard !isForeignPoolWindow(window, provider: providerKey) else { return nil }
             let id = window.id?.lowercased() ?? ""
             let label = window.label?.lowercased() ?? ""
             let text = "\(id) \(label)"

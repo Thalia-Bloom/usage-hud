@@ -265,7 +265,7 @@ struct ReadmeBadgeSection: View {
     private var preview: some View {
         let payload = badge.payload(state.snapshots)
         let label = payload.label.isEmpty ? "\(payload.provider.capitalized) \(payload.window)" : payload.label
-        let value = payload.usedPct.map { "\(Int($0.rounded()))%\(payload.showUsed ? " used" : "")" } ?? "unavailable"
+        let value = payload.usedPct.map { "\(StatusItemText.percent($0))\(payload.showUsed ? " used" : "")" } ?? "unavailable"
         let large = payload.style == "for-the-badge"
         let color = previewColor(payload)
         let radius: CGFloat = payload.style == "hud" ? 12 : ["flat-square", "for-the-badge"].contains(payload.style) ? 0 : 3

@@ -28,7 +28,12 @@ struct ICloudUsageSnapshot: Codable, Equatable {
 
         static func make(label: String, usedPct: Double?, resetAt: Date?, readAt: Date?,
                          now: Date, forceOld: Bool = false) -> Window {
-            let pct = usedPct.flatMap { $0.isFinite && $0 >= 0 && $0 <= 100 ? ($0 * 10).rounded() / 10 : nil }
+            let pct = usedPct.flatMap { value -> Double? in
+                guard value.isFinite, value >= 0, value <= 100 else { return nil }
+                if value > 0 && value < 0.1 { return 0.1 }
+                let rounded = (value * 10).rounded() / 10
+                return rounded >= 100 && value < 100 ? 99.9 : rounded
+            }
             let age = readAt.map { now.timeIntervalSince($0) }
             // The three-state wire format has no "recent". Conservatively old
             // after 10 minutes; never promote a panel's recent/old reading to live.
